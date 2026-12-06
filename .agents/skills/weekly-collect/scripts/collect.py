@@ -4,6 +4,7 @@ import argparse
 import concurrent.futures
 import html
 import json
+import os
 import re
 import shutil
 import urllib.error
@@ -262,35 +263,17 @@ def browser_collect(
     source: str,
     url: str,
     extraction: str,
-    profile_required: bool,
     filter_dates: bool = True,
 ) -> dict[str, Any]:
     if not shutil.which("playwright-cli"):
         return envelope(context, source, [], status="blocked", error="playwright-cli is not installed")
     profile = ROOT / ".playwright-cli" / "weekly-profiles" / source
-    if profile_required and not profile.exists():
-        return envelope(
-            context,
-            source,
-            [],
-            status="blocked",
-            error=f"Login required. Run: python3 .agents/skills/weekly-collect/scripts/login.py {source}",
-        )
     session = f"weekly-{source}"
     command = ["playwright-cli", f"-s={session}", "open", url, "--browser=chromium", "--persistent", "--profile", str(profile)]
     opened = run(command, timeout=90)
     if opened.returncode:
         return envelope(context, source, [], status="failed", error=opened.stderr.strip() or opened.stdout.strip())
     try:
-        login = browser_eval(session, "() => ({url: location.href, login: !!document.querySelector('input[type=password], [data-testid*=login], form[action*=login], form[action*=signin]')})")
-        if profile_required and (login.get("login") or "/login" in login.get("url", "")):
-            return envelope(
-                context,
-                source,
-                [],
-                status="blocked",
-                error=f"Login required. Run: python3 .agents/skills/weekly-collect/scripts/login.py {source}",
-            )
         run(["playwright-cli", f"-s={session}", "sleep", "3000"], timeout=10)
         raw_items = browser_eval(session, extraction)
         items = [item for item in raw_items if not filter_dates or in_window(item.get("publishedDate"), context)]
@@ -300,10 +283,6 @@ def browser_collect(
     finally:
         run(["playwright-cli", f"-s={session}", "close"], timeout=20)
 
-
-BLUESKY_EXTRACTION = r"""() => Array.from(document.querySelectorAll('[data-testid^="feedItem"], article')).slice(0, 100).map(el => { const post = el.querySelector('a[href*="/post/"]'); const links = Array.from(el.querySelectorAll('a[href]')).map(a => a.href).filter(h => h && !h.includes('bsky.app/profile') && !h.includes('bsky.app/hashtag')); return { author: el.querySelector('[data-testid="postAuthor"]')?.innerText?.trim() || '', handle: post?.getAttribute('href')?.split('/')[2] || '', text: el.querySelector('[data-testid="postText"]')?.innerText?.trim() || '', url: post?.href || null, embedUrl: post?.href || null, publishedDate: el.querySelector('time')?.getAttribute('datetime'), likes: 0, reposts: 0, hasLinks: links.length > 0, links, hasImages: !!el.querySelector('img[src*="cdn.bsky.app"]')}; }).filter(x => x.url)"""
-
-TWITTER_EXTRACTION = r"""() => Array.from(document.querySelectorAll('[data-testid="tweet"]')).slice(0, 100).map(el => { const post = el.querySelector('a[href*="/status/"]'); const links = Array.from(el.querySelectorAll('a[href]')).map(a => a.href).filter(h => h && !h.includes('x.com') && !h.includes('twitter.com')); return { author: el.querySelector('[data-testid="User-Name"] span')?.innerText?.trim() || '', handle: '', text: el.querySelector('[data-testid="tweetText"]')?.innerText?.trim() || '', url: post?.href || null, publishedDate: el.querySelector('time')?.getAttribute('datetime'), likes: 0, retweets: 0, isRetweet: false, hasLinks: links.length > 0, links}; }).filter(x => x.url)"""
 
 YOUTUBE_EXTRACTION = r"""() => Array.from(document.querySelectorAll('ytd-video-renderer')).slice(0, 30).map(el => { const a = el.querySelector('a#video-title'); const metadata = Array.from(el.querySelectorAll('#metadata-line span')).map(x => x.innerText.trim()); return { title: a?.innerText?.trim() || '', url: a?.href || null, channel: el.querySelector('#channel-name')?.innerText?.trim() || '', publishedDateText: metadata[1] || '', publishedDate: null, duration: el.querySelector('ytd-thumbnail-overlay-time-status-renderer')?.innerText?.trim() || '', views: metadata[0] || '', thumbnail: el.querySelector('img')?.src || null, source: 'fsharp-search' }; }).filter(x => x.url)"""
 
@@ -353,7 +332,6 @@ def collect_youtube(context: RunContext) -> dict[str, Any]:
             "https://www.youtube.com/results?search_query=F%23&sp=EgQIAxAB",
             YOUTUBE_EXTRACTION,
             False,
-            False,
         )
         now = datetime.now(timezone.utc)
         for item in browser.get("items", []):
@@ -368,12 +346,66 @@ def collect_youtube(context: RunContext) -> dict[str, Any]:
     return envelope(context, "youtube", deduped)
 
 
+def collect_chrome_capture(context: RunContext, source: str, env_name: str, url_pattern: str) -> dict[str, Any]:
+    capture_path = os.environ.get(env_name)
+    if not capture_path:
+        return envelope(
+            context,
+            source,
+            [],
+            status="blocked",
+            error=f"Capture posts in the signed-in Chrome tab, save the JSON, then set {env_name} to its path.",
+        )
+
+    path = Path(capture_path).expanduser()
+    if not path.is_file():
+        return envelope(context, source, [], status="failed", error=f"Chrome capture file not found: {path}")
+
+    try:
+        capture = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        return envelope(context, source, [], status="failed", error=f"Could not read Chrome capture: {error}")
+
+    if not isinstance(capture, dict) or not isinstance(capture.get("items"), list):
+        return envelope(context, source, [], status="failed", error="Chrome capture must be an object with an items array.")
+    if capture.get("sortMode") != "latest":
+        return envelope(context, source, [], status="blocked", error="Chrome capture must come from the Latest feed, not Top/popular results.")
+
+    raw_items = capture["items"]
+
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        url = item.get("url")
+        if not isinstance(url, str) or not re.match(url_pattern, url):
+            continue
+        if url in seen or not in_window(item.get("publishedDate"), context):
+            continue
+        seen.add(url)
+        items.append(item)
+
+    items.sort(key=lambda item: parse_date(item.get("publishedDate")) or datetime.min.replace(tzinfo=timezone.utc), reverse=True)
+    return envelope(context, source, items, status="ok", captureMethod="pi-chrome")
+
+
 def collect_bluesky(context: RunContext) -> dict[str, Any]:
-    return browser_collect(context, "bluesky", "https://bsky.app/hashtag/fsharp", BLUESKY_EXTRACTION, True)
+    return collect_chrome_capture(
+        context,
+        "bluesky",
+        "FSHARP_WEEKLY_BLUESKY_JSON",
+        r"^https://bsky\.app/profile/[^/]+/post/[^/?#]+$",
+    )
 
 
 def collect_twitter(context: RunContext) -> dict[str, Any]:
-    return browser_collect(context, "twitter", "https://x.com/hashtag/fsharp?src=hashtag_click&f=live", TWITTER_EXTRACTION, True)
+    return collect_chrome_capture(
+        context,
+        "twitter-x",
+        "FSHARP_WEEKLY_TWITTER_JSON",
+        r"^https://(www\.)?x\.com/[^/]+/status/\d+$",
+    )
 
 
 COLLECTORS: dict[str, tuple[str, Callable[[RunContext], dict[str, Any]]]] = {

@@ -1,5 +1,8 @@
 import importlib.util
+import json
+import os
 import sys
+import tempfile
 import unittest
 from datetime import date
 from pathlib import Path
@@ -28,6 +31,32 @@ class ResolveContextTests(unittest.TestCase):
     def test_rejects_invalid_week(self):
         with self.assertRaises(ValueError):
             resolve_context("2026-99")
+
+
+class TwitterChromeImportTests(unittest.TestCase):
+    def test_imports_only_unique_in_window_x_posts(self):
+        posts = [
+            {"url": "https://x.com/user/status/123", "publishedDate": "2026-12-05T12:00:00Z", "text": "in range"},
+            {"url": "https://x.com/user/status/123", "publishedDate": "2026-12-05T12:00:00Z", "text": "duplicate"},
+            {"url": "https://x.com/user/status/456", "publishedDate": "2026-11-20T12:00:00Z", "text": "too old"},
+            {"url": "https://example.com/post/789", "publishedDate": "2026-12-05T12:00:00Z", "text": "invalid host"},
+        ]
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8") as capture_file:
+            json.dump({"sortMode": "latest", "items": posts}, capture_file)
+            capture_file.flush()
+            previous = os.environ.get("FSHARP_WEEKLY_TWITTER_JSON")
+            os.environ["FSHARP_WEEKLY_TWITTER_JSON"] = capture_file.name
+            try:
+                context = resolve_context(None, today=date(2026, 12, 6))
+                result = collect.collect_twitter(context)
+            finally:
+                if previous is None:
+                    os.environ.pop("FSHARP_WEEKLY_TWITTER_JSON", None)
+                else:
+                    os.environ["FSHARP_WEEKLY_TWITTER_JSON"] = previous
+
+        self.assertEqual("ok", result["status"])
+        self.assertEqual(["https://x.com/user/status/123"], [item["url"] for item in result["items"]])
 
 
 class NuGetParsingTests(unittest.TestCase):
